@@ -1,0 +1,13 @@
+# Original files, real input data, local backups and test sessions are never tracked.
+private/
+input/
+inputs/
+exports/
+backups/
+*.local.*
+.env
+.env.*
+node_modules/
+test-results/
+playwright-report/
+.DS_Store
