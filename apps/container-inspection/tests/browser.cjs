@@ -60,12 +60,84 @@ const backup=async (p,id="backupBtn")=>{
     const old=await saved(p);
     assert.equal(old.schema,1);
     await p.evaluate(()=>localStorage.setItem('other-app','untouched'));
+    const damaged=await open(await browser.newContext());
+    await damaged.evaluate(()=>navigator.serviceWorker.ready.then(()=>true));
+    await damaged.click('#openPlan');
+    await damaged.setInputFiles('#planFile',{name:'legacy.csv',mimeType:'text/csv',
+      buffer:Buffer.concat([Buffer.from('C,'),Buffer.from([0x8f,0xa4,0x95,0x69]),Buffer.from('A,12,R\nD,B,3,R')])});
+    await damaged.waitForFunction(()=>document.querySelector('#planText').value.includes('���iA'));
+    await damaged.click('#previewPlan');
+    await damaged.click('#importPlan');
+    await damaged.locator('.quick').first().click();
+    await damaged.click('#pauseBtn');
+    await damaged.click('#settingsBtn');
+    const legacyBackup=await backup(damaged);
+    const legacyState=JSON.parse(legacyBackup).state;
+    assert.equal(legacyState.containers[0].p[0].sku,'���iA');
     legacy=false;
     await p.evaluate(async()=>{await (await navigator.serviceWorker.ready).update()});
     await Promise.all([p.waitForEvent('load'),click('applyUpdate')]);
     await p.waitForSelector('#correctPlan',{state:'attached'});
     assert.deepEqual(await saved(p),old);
     assert.equal(await p.evaluate(()=>localStorage.getItem('other-app')),'untouched');
+    await damaged.evaluate(async()=>{await (await navigator.serviceWorker.ready).update()});
+    await Promise.all([damaged.waitForEvent('load'),damaged.click('#applyUpdate')]);
+    await damaged.waitForSelector('#reviewWarning');
+    assert.deepEqual(await saved(damaged),legacyState);
+    assert(await damaged.locator('.quick').first().isDisabled());
+    await damaged.keyboard.press('1');await damaged.keyboard.press('Enter');
+    assert.deepEqual(await saved(damaged),legacyState);
+    await damaged.click('[data-tab=summary]');
+    assert(await damaged.isDisabled('#finishBtn'));
+    await damaged.click('#settingsBtn');
+    const rescued=JSON.parse(await backup(damaged,'rescueRaw'));
+    assert.deepEqual(JSON.parse(rescued.raw).state,legacyState);
+    assert.equal(JSON.parse(await backup(damaged)).state.containers[0].p[0].sku,'���iA');
+    await damaged.selectOption('#container','1');
+    await damaged.click('[data-tab=count]');
+    await damaged.locator('.quick').first().click();
+    assert.equal((await saved(damaged)).containers[1].p[0].qty,12);
+    await damaged.context().close();
+
+    const recover=await open(await browser.newContext());
+    await recover.click('#settingsBtn');
+    assert.match(await restore(recover,legacyBackup),/追加復元しました/);
+    await recover.waitForSelector('#reviewWarning');
+    const again=await open(await browser.newContext());
+    assert.match(await restore(again,await backup(recover)),/追加復元しました/);
+    assert.deepEqual((await saved(again)).containers,legacyState.containers);
+    await again.waitForSelector('#reviewWarning');
+    await again.context().close();
+
+    const correct=async(page,csv)=>{
+      await page.click('#openPlan');await page.click('#correctPlan');
+      await page.fill('#source','改訂');await page.fill('#reason','原票と照合');
+      await page.fill('#planText',csv);await page.click('#previewPlan');
+      await page.click('#importPlan');
+    };
+    await correct(recover,'C,商品A,12,R');
+    assert(await recover.isHidden('#reviewWarning'));
+    const fixed=await saved(recover);
+    assert.equal(fixed.plans[0].changes[0].before.items[0][0],'���iA');
+    assert.deepEqual(fixed.containers[0].p,legacyState.containers[0].p);
+    await recover.click('[data-tab=history]');
+    assert.match((await backup(recover,'csvBtn')).toString(),/"不明","不明","不明","���iA".*"旧SKU","集計外"/);
+    await recover.click('#retiredTitle');
+    await recover.click('#retiredActions button'); // empty reason
+    assert.deepEqual(await saved(recover),fixed);
+    recover.removeAllListeners('dialog');
+    recover.on('dialog',d=>d.type()==='prompt'?d.accept('原票で誤登録確認'):d.accept());
+    await recover.click('#retiredActions button');
+    const resolved=await saved(recover);
+    assert.deepEqual(resolved.containers[0].p[0],{...legacyState.containers[0].p[0],deleted:true});
+    assert.match(resolved.containers[0].events.at(-1).detail,/誤登録確認/);
+    await recover.click('[data-tab=summary]');await recover.click('#finishBtn');
+    assert((await saved(recover)).containers[0].finished);
+    const cleaned=await open(await browser.newContext());
+    assert.match(await restore(cleaned,await backup(recover)),/追加復元しました/);
+    assert.deepEqual(await saved(cleaned),await saved(recover));
+    await cleaned.context().close();await recover.context().close();
+    console.log('PASS legacy CP932 corruption, SW upgrade, unaffected plan, v1/v2 backup, correction and audited cancellation');
     await context.setOffline(true);
     await p.close();
     p=await open(context);
@@ -122,11 +194,56 @@ const backup=async (p,id="backupBtn")=>{
     assert.match(await restore(another,audit),/重複/);
     assert.deepEqual(await saved(another),after);
     console.log('PASS v1 SW update, offline new tab, two tabs, CSV, 3+498, rollback, correction and audit roundtrip');
+    const fresh=await open(await browser.newContext());
+    await fresh.click('#openPlan');await fresh.fill('#planText','A,X,12,R');
+    await fresh.click('#previewPlan');await fresh.click('#importPlan');
+    await fresh.locator('.quick').first().click();await fresh.click('#pauseBtn');
+    const original=(await saved(fresh)).containers[0].p[0].origin;
+    await fresh.locator('.pallet').first().click();
+    await fresh.locator('.quick').nth(1).click();
+    await correct(fresh,'B,Y,12,T');
+    await fresh.click('[data-tab=history]');
+    const csv=(await backup(fresh,'csvBtn')).toString();
+    assert.match(csv,/"1","A","R","X","1","15".*"旧SKU","集計外","2","B","T"/);
+    await fresh.click('#settingsBtn');
+    const packet=JSON.parse(await backup(fresh));
+    assert.deepEqual(packet.state.containers[0].p[0].origin,original);
+    const isolated=await open(await browser.newContext());
+    const reject=async mutate=>{
+      const bad=structuredClone(packet);
+      mutate(bad.state.containers[0],bad.state.plans[0]);
+      assert.doesNotMatch(await restore(isolated,Buffer.from(JSON.stringify(bad))),/追加復元しました/);
+      assert.equal(await raw(isolated),null);
+    };
+    await reject(x=>x.finished=true);
+    await reject(x=>x.p[0].origin.version=2);
+    await reject(x=>x.p[0].origin.id='B');
+    await reject((x,plan)=>{
+      const r=plan.changes[0];
+      plan.changes.push({...r,before:r.after,after:r.before});
+      Object.assign(plan,r.before);
+      x.events.push({...x.events.at(-1)});
+    });
+    await isolated.evaluate(k=>localStorage.setItem(k,'{broken'),key);
+    await isolated.reload();await isolated.waitForSelector('#openPlan:disabled');
+    await isolated.click('#settingsBtn');
+    assert(await isolated.isDisabled('#backupBtn'));
+    assert.equal(JSON.parse(await backup(isolated,'rescueRaw')).raw,'{broken');
+    assert.equal(await raw(isolated),'{broken');
+    await isolated.context().close();
+    await fresh.click('[data-tab=count]');await fresh.locator('.quick').first().click();
+    await fresh.click('#pauseBtn');
+    await correct(fresh,'B,Y,13,T');
+    await fresh.locator('.pallet').first().click();await fresh.click('#deleteBtn');
+    const late=(await saved(fresh)).containers[0].p[1];
+    assert(late.deleted);assert.equal(late.origin.version,2);
+    await fresh.context().close();
+    console.log('PASS CSV registration identity, later edits, conflicting backups, raw rescue');
     for(const size of [20,24]){
       const fixture={...old,plans:[],containers:[]};
       for(let i=0;i<size;i++){
         fixture.plans.push({id:'FAKE-'+i,ref:'R',items:Array.from({length:1000},(_,j)=>['0'+j+'架'.repeat(36)+'x'.repeat(72),123])});
-        fixture.containers.push({...before.containers[0],p:before.containers[0].p.map(r=>({...r,sku:fixture.plans[i].items[0][0]}))});
+        fixture.containers.push({...before.containers[0],p:before.containers[0].p.map(({origin,...r})=>({...r,sku:fixture.plans[i].items[0][0]}))});
       }
       const v1=Buffer.from(JSON.stringify({app:'container-inspection',version:1,state:fixture},null,2));
       const src=await open(await browser.newContext());
@@ -152,6 +269,32 @@ const backup=async (p,id="backupBtn")=>{
       }else assert(file.length<5000000&&file.length>4700000);
       await src.context().close();await dest.context().close();
     }
+    // Simulate an accidental downgrade only on the isolated loopback server.
+    const recoveryContext=await browser.newContext();
+    const newer=await open(recoveryContext);
+    await newer.evaluate(()=>navigator.serviceWorker.ready.then(()=>true));
+    assert.match(await restore(newer,audit),/追加復元しました/);
+    const priorRaw=await raw(newer);
+    legacy=true;
+    await newer.evaluate(async()=>{await (await navigator.serviceWorker.ready).update()});
+    await Promise.all([newer.waitForEvent('load'),newer.click('#applyUpdate')]);
+    await newer.waitForFunction(()=>document.querySelector('#writeStatus').textContent.includes('読み込めません'));
+    assert.equal(await raw(newer),priorRaw);
+    legacy=false;
+    await newer.evaluate(async()=>{await (await navigator.serviceWorker.ready).update()});
+    await newer.waitForSelector('#applyUpdate',{state:'visible'});
+    const waiting=recoveryContext.serviceWorkers().find(w=>w.url()===url+'sw.js'&&w!==recoveryContext.serviceWorkers()[0]);
+    const activated=waiting.evaluate(()=>new Promise(resolve=>{
+      if(self.registration.active?.state==='activated'&&!self.registration.waiting)return resolve(true);
+      self.addEventListener('activate',()=>resolve(true));
+    }));
+    await newer.close();
+    await Promise.race([activated,new Promise((_,reject)=>setTimeout(()=>reject(Error('worker activation timeout')),8000))]);
+    const restarted=await open(recoveryContext);
+    assert.equal(await raw(restarted),priorRaw);
+    await restarted.click('#settingsBtn');
+    assert.deepEqual(JSON.parse(await backup(restarted)).state,after);
+    console.log('PASS accidental v1 downgrade preserves data, compatible shell and full restart restore access');
     assert.deepEqual(errors,[]);
   }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>server.close());

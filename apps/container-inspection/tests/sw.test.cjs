@@ -17,7 +17,7 @@ async function event(name,data={}){let promise;hooks.get(name)({...data,waitUnti
  assert(!skipped,'install must not skip waiting automatically');
  assert(cachesMap.has(other));
  await event('activate');assert(claimed);assert(cachesMap.has(other));assert(!cachesMap.has(old));
- const app=cachesMap.get('personal-web-tools-container-inspection-shell-v2');assert(app.entries.has(base+'app.js'));
+ const app=cachesMap.get('personal-web-tools-container-inspection-shell-v3');assert(app.entries.has(base+'app.js'));
  const res=await event('fetch',{request:{method:'GET',url:base,mode:'navigate'}});assert.equal(await res.text(),'fixture:'+base);
  const scriptRes=await event('fetch',{request:{method:'GET',url:base+'app.js',mode:'cors'}});assert.equal(await scriptRes.text(),'fixture:'+base+'app.js');
  assert.equal(await event('fetch',{request:{method:'GET',url:'https://test.invalid/personal-web-tools/apps/pallet-counter/',mode:'navigate'}}),undefined);

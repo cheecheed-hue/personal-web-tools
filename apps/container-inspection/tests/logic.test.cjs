@@ -85,9 +85,38 @@ assert.equal(run('c().changes[0].before.items[0][1]'),15);
 assert.throws(()=>run('const damaged=cp(state);damaged.plans[1].changes[0].after.id="changed";validateState(damaged)'),/訂正履歴/);
 assert.throws(()=>run('const duplicate=cp(state);duplicate.plans[1].uid=duplicate.plans[0].uid;validateState(duplicate)'),/重複/);
 assert.throws(()=>run('readBackup(JSON.stringify({app:APP,version:1,state:state}))'),/退避形式/);
-assert.throws(()=>run('const oversized=cp(state);oversized.containers[0].events=Array(5300).fill({type:"X",at:1,detail:"X".repeat(1000)});recordFor(oversized,1)'),/上限/);
+assert.throws(()=>run('const oversized=cp(state);oversized.containers[0].events.push(...Array(5300).fill({type:"X",at:1,detail:"X".repeat(1000)}));recordFor(oversized,1)'),/上限/);
 const key=run('KEY');
 store.set(key,'invalid');
 run('readSaved();commit(12)');
 assert(!run('canWrite()'));assert.equal(store.get(key),'invalid');
 console.log('PASS: strict CSV, bytes, ambiguous encoding, unit, equal totals, refs, interruption, preview changes, audit, duplicate IDs, capacity and unreadable storage');
+
+// Legacy data must survive independently of the stricter plan import path.
+const legacy=json('({...fresh(),schema:1,plans:[{id:"C",ref:"R",items:[["A",1]]}],containers:[newContainer()]})');
+legacy.plans[0].items[0][0]='A\ufeffB';
+legacy.containers[0].events.push({type:'登録確認',at:1,detail:'原文�\ufeff'});
+sandbox.legacy=legacy;
+assert.throws(()=>parse('C,A\ufeffB,1,R'));
+assert.throws(()=>parse('C,A,1,R\ufeff'));
+assert(run('needsReview(validateState(legacy).plans[0])'));
+assert.deepEqual(json('readBackup(backupText(validateState(legacy))).containers'),legacy.containers);
+assert.deepEqual(json('readBackup(backupText(validateState(legacy))).plans[0].items'),legacy.plans[0].items);
+store.delete(key);
+run("readSaved();$('planText').value='C,X,1,R';$('previewPlan').onclick();$('importPlan').onclick()");
+function correct(sku){
+  get('correctPlan').onclick();
+  get('source').value='rev';get('reason').value='照合';get('planText').value='C,'+sku+',1,R';
+  get('previewPlan').onclick();get('importPlan').onclick();
+  assert.equal(get('planError').textContent,'');
+}
+correct('Y');correct('X'); // no earlier pallet for X
+run('commit(1);pause()');
+assert.equal(run('d().p[0].origin.version'),3);
+correct('Z');correct('W'); // legitimate later changes with retired X
+assert.equal(run('readBackup(backupText(state)).containers[0].p[0].origin.version'),3);
+assert.throws(()=>run('const ended=cp(state);ended.containers[0].finished=true;validateState(ended)'),/終了/);
+assert.throws(()=>run('const conflict=cp(state);conflict.containers[0].p[0].origin.ref="Q";validateState(conflict)'),/登録時計画/);
+assert.throws(()=>run('const moved=cp(state);moved.containers[0].p[0].sku="W";validateState(moved)'),/登録履歴/);
+assert.throws(()=>run('const lost=cp(state);lost.containers[0].events.pop();validateState(lost)'),/変更履歴/);
+console.log('PASS: BOM and legacy event text, safe reintroduction before first registration, subsequent corrections, incompatible snapshots');

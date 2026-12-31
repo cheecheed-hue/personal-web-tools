@@ -6,15 +6,18 @@ const fresh=()=>({schema:2,ci:0,base:180,mult:2.2,plans:[],containers:[]});
 const DEMO_PLANS=[{id:'FICTIONAL-DEMO-A',ref:'SYNTHETIC',items:[['EXAMPLE-X07',30],['EXAMPLE-X70',48],['EXAMPLE-Y01',19]]},{id:'FICTIONAL-DEMO-B',ref:'SYNTHETIC',items:[['EXAMPLE-X07',24],['EXAMPLE-X70',32],['EXAMPLE-Z01',14]]}];
 const cp=v=>structuredClone(v), esc=v=>String(v??'').replace(/[&<>"']/g,k=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[k]));
 const isInt=(n,min,max)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
-const ts=n=>isInt(n,0,8640000000000000), str=(v,min,max)=>typeof v==='string'&&v.length>=min&&v.length<=max&&!/[\u0000-\u001f\u007f\ufffd\ufeff]/.test(v);
+const ts=n=>isInt(n,0,8640000000000000), storedString=(v,min,max)=>typeof v==='string'&&v.length>=min&&v.length<=max&&!/[\u0000-\u001f\u007f]/.test(v);
+const suspect=v=>/[\ufffd\ufeff]/.test(v);
+const str=(v,min,max)=>storedString(v,min,max)&&!suspect(v);
+const needsReview=p=>!!p&&(suspect(p.id)||suspect(p.ref)||p.items.some(([sku])=>suspect(sku)));
 const planKey=p=>JSON.stringify([p.id,p.ref]);
 const normSKU=v=>String(v).normalize('NFKC').toUpperCase().replace(/[^\p{L}\p{N}]/gu,'');
-function normalizePlan(v) {
-  if(!v||!str(v.id,1,100)||!str(v.ref===undefined?'':v.ref,0,100)||!Array.isArray(v.items)||!v.items.length||v.items.length>1000)throw Error('コンテナ・SKU・数量の形式をご確認ください。');
+function normalizePlan(v,check=str) {
+  if(!v||!check(v.id,1,100)||!check(v.ref===undefined?'':v.ref,0,100)||!Array.isArray(v.items)||!v.items.length||v.items.length>1000)throw Error('コンテナ・SKU・数量の形式をご確認ください。');
   const id=v.id.trim(),ref=(v.ref??'').trim(), seen=new Set(),items=[];
   if(!id)throw Error('コンテナ番号が空です。');
   for(const row of v.items){
-    if(!Array.isArray(row)||row.length!==2||!str(row[0],1,120)||!isInt(row[1],1,9999999))throw Error('SKUと予定数を確認してください（正の整数）');
+    if(!Array.isArray(row)||row.length!==2||!check(row[0],1,120)||!isInt(row[1],1,9999999))throw Error('SKUと予定数を確認してください（正の整数）');
     const sku=row[0].trim(), n=normSKU(sku);
     if(!sku||!n||seen.has(n))throw Error('同じコンテナ内に重複したSKUがあります。');
     seen.add(n);items.push([sku,row[1]]);
@@ -22,21 +25,25 @@ function normalizePlan(v) {
   return {id,ref,items};
 }
 // The public plan format never supplies identity or audit metadata.
-function storedPlan(p, schema) {
-  const current = normalizePlan(p);
+function savedSnapshot(p){
+  const current=normalizePlan(p,storedString);
   if(p.id!==current.id||p.ref!==current.ref||p.items.some(([name],i)=>name!==current.items[i][0]))
     throw Error('保存済みの計画に正規形式でない値があります。');
+  return current;
+}
+function storedPlan(p, schema) {
+  const current=savedSnapshot(p);
   if (schema === 1) {
     if ('uid' in p || 'changes' in p) throw Error('旧形式に訂正情報が混在しています。');
     return {...current, uid:'legacy:'+planKey(current), changes:[]};
   }
-  if (!str(p.uid,1,500) || !Array.isArray(p.changes)) throw Error('内部計画ID・訂正履歴が不正です。');
+  if (!storedString(p.uid,1,500) || !Array.isArray(p.changes)) throw Error('内部計画ID・訂正履歴が不正です。');
   const changes = p.changes.map(r => {
     if (!r || !ts(r.at) || !str(r.source,1,100) || !r.source.trim() ||
         !str(r.reason,1,300) || !r.reason.trim() || r.confirmed !== true || typeof r.wasFinished !== 'boolean') {
       throw Error('訂正履歴が不正です。');
     }
-    return {before:normalizePlan(r.before), after:normalizePlan(r.after), source:r.source,
+    return {before:savedSnapshot(r.before), after:savedSnapshot(r.after), source:r.source,
       reason:r.reason, at:r.at, confirmed:true, wasFinished:r.wasFinished};
   });
   changes.forEach((r,i) => {
@@ -62,6 +69,51 @@ function saveFailure(count, message) {
   status();
   return failure;
 }
+// Registration order in the append-only event list survives clock changes.
+// A legacy pallet without registration metadata remains unknown in exports.
+function validateRegistrations(plan,x){
+  const versions=[...plan.changes.map(r=>r.before),plan];
+  const names=versions.map(v=>new Set(v.items.map(([sku])=>sku)));
+  const registrations=new Map();
+  let version=1;
+  for(const e of x.events){
+    if(e.type==='計画訂正'){
+      const change=plan.changes[version-1];
+      if(!change||change.at!==e.at||e.detail!==change.source+' ／ '+change.reason)
+        throw Error('計画訂正と変更履歴が一致しません。');
+      version++;
+    }else if(e.type==='登録'){
+      const match=/^P(\d+) /.exec(e.detail);
+      if(match){
+        const id=Number(match[1]);
+        registrations.set(id,registrations.has(id)?null:{version,event:e});
+      }
+    }
+  }
+  if(version!==versions.length)throw Error('計画訂正の変更履歴が不足しています。');
+  // An SKU can return before its first pallet, never after a pallet (even cancelled).
+  const lastStart=new Map();
+  names.forEach((set,i)=>{
+    for(const sku of set)if(!names[i-1]?.has(sku))lastStart.set(sku,i+1);
+  });
+  for(const p of x.p){
+    if(x.finished&&!p.deleted&&!names.at(-1).has(p.sku))
+      throw Error('旧SKUの有効実績が残る計画は終了できません。');
+    const reg=registrations.get(p.id);
+    if(p.origin===undefined&&version===1)continue;
+    const o=p.origin;
+    const prefix='P'+pad(p.id)+' '+p.sku+' × ';
+    if(!reg||reg.event.at!==p.at||!reg.event.detail.startsWith(prefix)||
+        !/^[1-9]\d{0,3}$/.test(reg.event.detail.slice(prefix.length))||
+        !names[reg.version-1].has(p.sku)||reg.version<lastStart.get(p.sku))
+      throw Error('登録履歴とSKUが不一致、または旧SKU実績の再使用です。');
+    const snapshot=versions[reg.version-1];
+    if(o!==undefined&&(!o||o.uid!==plan.uid||o.version!==reg.version||o.id!==snapshot.id||
+        o.ref!==snapshot.ref||o.sku!==p.sku))
+      throw Error('パレットの登録時計画・版が一致しません。');
+  }
+}
+
 function validateState(v){
   if(!v||![1,2].includes(v.schema)||!Array.isArray(v.plans)||v.plans.length>500||!Array.isArray(v.containers)||v.plans.length!==v.containers.length||!isInt(v.ci,0,Math.max(0,v.plans.length-1))||!isInt(v.base,30,1800)||typeof v.mult!=='number'||!Number.isFinite(v.mult)||v.mult<1.5||v.mult>5)throw Error('保存形式が不正です。');
   const plans=v.plans.map(p=>storedPlan(p,v.schema)), keys=plans.map(planKey);
@@ -75,15 +127,16 @@ function validateState(v){
       if(!p||!isInt(p.id,1,x.next-1)||ids.has(p.id)||!skus.has(p.sku)||!isInt(p.qty,1,9999)||!ts(p.at)||!isInt(p.interval,0,86400000)||typeof p.gap!=='boolean'||typeof p.checked!=='boolean'||typeof p.edited!=='boolean'||(p.deleted!==undefined&&typeof p.deleted!=='boolean'))throw Error('パレット記録の形式が不正です。');
       ids.add(p.id);
     }
-    if(!x.events.every(e=>e&&str(e.type,1,50)&&str(e.detail,0,1000)&&ts(e.at)))throw Error('変更履歴の形式が不正です。');
+    if(!x.events.every(e=>e&&storedString(e.type,1,50)&&storedString(e.detail,0,1000)&&ts(e.at)))throw Error('変更履歴の形式が不正です。');
+    validateRegistrations(plans[i],x);
     const gIds=new Set();
     for(const g of x.gaps){
-      if(!g||!str(g.id,1,100)||gIds.has(g.id)||!ts(g.start)||!ts(g.detected)||(g.end!==null&&!ts(g.end))||!isInt(g.limit,0,86400000)||!isInt(g.after,0,x.next-1)||(g.reason!==null&&!str(g.reason,0,300)))throw Error('登録間隔の履歴が不正です。');
+      if(!g||!storedString(g.id,1,100)||gIds.has(g.id)||!ts(g.start)||!ts(g.detected)||(g.end!==null&&!ts(g.end))||!isInt(g.limit,0,86400000)||!isInt(g.after,0,x.next-1)||(g.reason!==null&&!storedString(g.reason,0,300)))throw Error('登録間隔の履歴が不正です。');
       gIds.add(g.id);
     }
     if(x.activeGap!==null&&(!gIds.has(x.activeGap)||!x.running||x.gaps.find(g=>g.id===x.activeGap).end!==null))throw Error('登録間隔の状態が不正です。');
     if(x.gaps.some(g=>g.end===null&&g.id!==x.activeGap))throw Error('未終了の登録間隔が不正です。');
-    return {p:x.p.map(p=>({id:p.id,sku:p.sku,qty:p.qty,at:p.at,interval:p.interval,gap:p.gap,checked:p.checked,edited:p.edited,deleted:p.deleted===true})),events:x.events.map(e=>({type:e.type,detail:e.detail,at:e.at})),gaps:x.gaps.map(g=>({id:g.id,start:g.start,detected:g.detected,end:g.end,limit:g.limit,after:g.after,reason:g.reason})),samples:x.samples.slice(-8),running:x.running,anchor:x.anchor,acked:x.acked,activeGap:x.activeGap,next:x.next,sku:x.sku,finished:x.finished,fromStart:x.fromStart,uncertain:x.uncertain};
+    return {p:x.p.map(p=>({...(p.origin===undefined?{}:{origin:{uid:p.origin.uid,version:p.origin.version,id:p.origin.id,ref:p.origin.ref,sku:p.origin.sku}}),id:p.id,sku:p.sku,qty:p.qty,at:p.at,interval:p.interval,gap:p.gap,checked:p.checked,edited:p.edited,deleted:p.deleted===true})),events:x.events.map(e=>({type:e.type,detail:e.detail,at:e.at})),gaps:x.gaps.map(g=>({id:g.id,start:g.start,detected:g.detected,end:g.end,limit:g.limit,after:g.after,reason:g.reason})),samples:x.samples.slice(-8),running:x.running,anchor:x.anchor,acked:x.acked,activeGap:x.activeGap,next:x.next,sku:x.sku,finished:x.finished,fromStart:x.fromStart,uncertain:x.uncertain};
   });
   return {schema:2,ci:v.ci,base:v.base,mult:v.mult,plans,containers};
 }
@@ -95,11 +148,11 @@ function readSaved(){
     if(raw===null){real=fresh();revision=0;}
     else{const v=JSON.parse(raw);if(v.app!==APP||!isInt(v.revision,1,Number.MAX_SAFE_INTEGER-1))throw Error('保存形式が不正です');real=validateState(v.state);revision=v.revision;}
     rawSaved=raw;failure='';readError='';saveBlocked=false;if(!demo)state=real;
-  }catch(e){readError='保存データを読み込めません。元データは上書きしません。';saveBlocked=true;}
+  }catch(e){readError='保存データを読み込めません。上書きせず、設定の「保存原文を救出」で保管してください。';saveBlocked=true;}
 }
 function canWrite(){return locked&&!saveBlocked&&!readError&&!updating&&!versionStale}
 function status(){
-  const label=demo?'デモ専用データ（保存しない）':versionStale?'新バージョンへ切替済み：再読込してください':readError||saveBlocked?'保存エラー・編集停止':locked?'端末内保存（このブラウザー）':'閲覧のみ：他画面の編集中または編集権未取得';
+  const label=demo?'デモ専用データ（保存しない）':versionStale?'表示が古い可能性があります。全タブを閉じて再起動してください':readError||saveBlocked?'保存エラー・編集停止':locked?'端末内保存（このブラウザー）':'閲覧のみ：他画面の編集中または編集権未取得';
   $('storageStatus').textContent=label;$('writeStatus').textContent=demo?label:[readError||label,failure].filter(Boolean).join(' ／ ');
   $('writeStatus').classList.toggle('bad',!demo&&(!canWrite()||!!failure));$('retryWrite').classList.toggle('hidden',canWrite()||demo);
 }
@@ -159,7 +212,7 @@ function threshold(){const a=d().samples.slice(-8).sort((a,b)=>a-b);if(a.length<
 function begin(){const x=d();x.running=true;x.finished=false;x.anchor=Date.now();x.acked=false;x.activeGap=null;x.fromStart=true;x.uncertain=false;event('開始','作業を開始・再開');}
 function closeGap(end,reason){const x=d();if(x.activeGap!==null){const g=x.gaps.find(g=>g.id===x.activeGap);if(g){g.end=Math.max(g.start,end);g.reason=g.reason||reason;}x.activeGap=null}}
 function pauseMutation(){const x=d();closeGap(Date.now(),'中断');x.running=false;x.anchor=null;x.acked=false;x.uncertain=false;event('中断','作業を中断');}
-function pause(){if(!c())return;if(tx(()=>{if(d().running)pauseMutation();else begin()}))render()}
+function pause(){if(!c()||needsReview(c())&&!d().running)return;if(tx(()=>{if(d().running)pauseMutation();else begin()}))render()}
 function addGap(now,reason=null){const x=d(),id=now+'-'+x.next+'-'+x.gaps.length;x.gaps.push({id,start:x.anchor,detected:now,end:null,limit:threshold(),after:x.next-1,reason});x.activeGap=id;}
 function tick(){
   const now=Date.now(),x=d(),sec=x.running&&x.anchor!==null?Math.max(0,Math.floor((now-x.anchor)/1000)):0,lim=threshold();
@@ -179,7 +232,7 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden&&d().runnin
 function selectSku(i){if(!c()||i<0||i>=c().items.length)return false;if(i===d().sku)return true;if(entry&&!confirm('入力途中の数量を破棄してSKUを切り替えますか？'))return false;if(!demo&&!canWrite()){toast('閲覧モードではSKUを変更できません。');return false;}if(!tx(()=>{d().sku=i;}))return false;entry='';selected=null;render();return true;}
 function setTab(t){tab=t;render()}
 function commit(value){
-  if(!c())return;const n=Number(value);
+  if(!c()||needsReview(c()))return;const n=Number(value);
   if(!Number.isInteger(n)||n<1||n>9999){$('message').textContent='1〜9999のケース数を入力してください。';return}
   const now=Date.now(),id=selected;let msg='';
   if(d().finished&&!confirm('終了済みです。作業を再開して記録しますか？'))return;
@@ -194,20 +247,21 @@ function commit(value){
       if(!x.fromStart&&!gap&&!x.uncertain&&delta>=10)x.samples.push(delta);
       if(gap&&x.activeGap===null)addGap(Math.max(now,x.anchor),x.uncertain?'中断・復帰を含む空白':'登録時検知');
       closeGap(now,'次パレット登録');
-      const p={id:x.next++,sku:sku(),qty:n,at:now,interval:delta,gap,checked:false,edited:false,deleted:false};x.p.push(p);
+      const origin={uid:c().uid,version:(c().changes?.length??0)+1,id:c().id,ref:c().ref,sku:sku()};
+      const p={origin,id:x.next++,sku:sku(),qty:n,at:now,interval:delta,gap,checked:false,edited:false,deleted:false};x.p.push(p);
       event('登録','P'+pad(p.id)+' '+p.sku+' × '+n,now);x.anchor=now;x.acked=false;x.fromStart=false;x.uncertain=false;msg='P'+pad(p.id)+' '+n+'ケース 登録';
     }
   }))return;
   entry='';selected=null;$('message').textContent='';render();toast(msg);
 }
-function keypress(k){if(!c()||!demo&&!canWrite())return;$('message').textContent='';if(k==='C')entry='';else if(k==='⌫')entry=entry.slice(0,-1);else if(k==='確定'){commit(entry);return}else if(['12','15','16'].includes(k)){commit(k);return}else entry=(entry+k).replace(/^0+(?=\d)/,'').slice(0,4);$('entry').textContent=entry||'0'}
-function pick(p){if(!demo&&!canWrite())return;selected=p.id;entry=String(p.qty);render()}
+function keypress(k){if(needsReview(c())||!c()||!demo&&!canWrite())return;$('message').textContent='';if(k==='C')entry='';else if(k==='⌫')entry=entry.slice(0,-1);else if(k==='確定'){commit(entry);return}else if(['12','15','16'].includes(k)){commit(k);return}else entry=(entry+k).replace(/^0+(?=\d)/,'').slice(0,4);$('entry').textContent=entry||'0'}
+function pick(p){if(needsReview(c()))return;if(!demo&&!canWrite())return;selected=p.id;entry=String(p.qty);render()}
 function renderHistory(){const x=d();$('historyHelp').textContent='現在の警告基準 '+duration(threshold())+' ／学習対象 '+x.samples.length+'件。登録漏れは推定です。';
 const lines=[...x.gaps.map(g=>({t:g.detected,html:'<div class="logrow" style="border-color:#e8ba72"><strong class="warn">登録空白 '+(g.end!==null?duration(Math.max(0,Math.floor((g.end-g.start)/1000))):'継続中')+'</strong><small>'+fmt(g.start)+' ～ '+(g.end!==null?fmt(g.end):'現在')+' ｜ P'+pad(g.after)+' の後<br>'+esc(g.reason||'未確認')+'</small></div>'})),...x.events.map(e=>({t:e.at,html:'<div class="logrow"><strong>'+esc(e.type)+'　'+esc(e.detail)+'</strong><small>'+fmt(e.at)+'</small></div>'}))].sort((a,b)=>b.t-a.t);$('logList').innerHTML=lines.length?lines.map(l=>l.html).join(''):'<div class="empty">履歴はまだありません</div>'}
 function render(){
-  const x=d(),items=c()?.items||[],rows=skuRows(),a=sum(rows),t=items[x.sku]?.[1]||0,total=sum(active()),target=items.reduce((s,v)=>s+v[1],0),writable=demo||canWrite();
+  const x=d(),items=c()?.items||[],rows=skuRows(),a=sum(rows),t=items[x.sku]?.[1]||0,total=sum(active()),target=items.reduce((s,v)=>s+v[1],0),writable=(demo||canWrite())&&!needsReview(c());
   $('demoBanner').classList.toggle('hidden',!demo);$('leaveDemo').classList.toggle('hidden',!demo);
-  const opts=state.plans.map((v,i)=>'<option value="'+i+'">'+esc(v.id)+'　｜　'+esc(v.ref||'参照なし')+'</option>');$('container').innerHTML=opts.join('')||'<option value="">計画を追加してください</option>';$('container').value=c()?String(state.ci):'';
+  const opts=state.plans.map((v,i)=>'<option value="'+i+'">'+(needsReview(v)?'【要確認】':'')+esc(v.id)+'　｜　'+esc(v.ref||'参照なし')+'</option>');$('container').innerHTML=opts.join('')||'<option value="">計画を追加してください</option>';$('container').value=c()?String(state.ci):'';
   $('overall').textContent=total+' / '+target+' ケース';$('progress').style.width=(target?Math.min(100,total/target*100):0)+'%';$('progress').style.background=total>target?'#b92035':'#007c70';
   document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));['count','summary','history'].forEach(v=>$(v+'Panel').classList.toggle('hidden',tab!==v));$('palletPanel').classList.toggle('hidden',tab!=='count');
   $('activeSkuText').textContent=sku()||'計画なし';renderRecent();$('prevSku').disabled=!writable||!c()||x.sku===0;$('nextSku').disabled=!writable||!c()||x.sku>=items.length-1;$('planned').textContent=t;$('actual').textContent=a;$('remaining').textContent=Math.abs(t-a);$('remainLabel').textContent=a>t?'超過':'残数';$('remaining').className='metric '+(a>t?'bad':a===t?'good':'');
@@ -216,11 +270,15 @@ function render(){
   renderAudit();const currentRows=active();let matches=0;$('summaryList').innerHTML='';items.forEach((v,i)=>{const pr=currentRows.filter(p=>p.sku===v[0]),q=sum(pr),diff=v[1]-q;if(!diff)matches++;const div=document.createElement('div');div.className='skurow';div.innerHTML='<div><button>'+esc(v[0])+'</button><small>'+pr.length+'枚　'+q+' / '+v[1]+' ケース</small><div class="bar"><span style="width:'+Math.min(100,q/v[1]*100)+'%;background:'+(q>v[1]?'#b92035':'#007c70')+'"></span></div></div><span class="tag '+(diff===0?'good':diff<0?'bad':'warn')+'">'+(diff===0?'一致':diff<0?'超過 '+(-diff):'残 '+diff)+'</span>';div.querySelector('button').disabled=!writable;div.querySelector('button').onclick=()=>{if(selectSku(i))setTab('count')};$('summaryList').append(div)});$('completed').textContent=matches+' / '+items.length+' SKU 一致';$('finishBtn').textContent=x.finished?'終了済み':'検品を終了する';$('finishBtn').disabled=!c()||x.finished||!writable;
   $('baseThreshold').value=state.base;$('multiplier').value=state.mult;
   ['pauseBtn','skuPickerBtn','checkBtn','deleteBtn','resetBtn','container','ackBtn'].forEach(id=>$(id).disabled=!c()||!writable);
+  $('reviewWarning').classList.toggle('hidden',!needsReview(c()));
+  $('container').disabled=!c()||!demo&&!canWrite();
+  if(x.running)$('pauseBtn').disabled=!demo&&!canWrite();
   document.querySelectorAll('#keyboard button').forEach(b=>b.disabled=!c()||!writable);
   ['baseThreshold','multiplier'].forEach(id=>$(id).disabled=!writable);
   $('openPlan').disabled=demo||!canWrite();$('backupOne').disabled=$('backupBtn').disabled=demo||!!readError||!c();$('restoreBtn').disabled=demo||!canWrite();$('applyUpdate').disabled=demo||!canWrite()||state.containers.some(z=>z.running)||!!entry||selected!==null;
   $('planHelp').textContent=state.plans.length?state.plans.length+'件の計画（現在の記録は端末保存）':'初めて使う場合は検品計画を追加してください。';
-  $('csvBtn').disabled=!c();renderHistory();status();
+  $('rescueRaw').disabled=demo;
+  $('csvBtn').disabled=!c()||!!readError||versionStale;renderHistory();status();
 }
 $('container').onchange=e=>{const n=Number(e.target.value);if(!isInt(n,0,state.plans.length-1))return;if(entry&&!confirm('入力途中の数量を破棄しますか？')){render();return;}if(tx(()=>{if(d().running)pauseMutation();state.ci=n;})){entry='';selected=null;}render();};
 $('prevSku').onclick=()=>selectSku(d().sku-1);$('nextSku').onclick=()=>selectSku(d().sku+1);
@@ -230,19 +288,41 @@ $('ackBtn').onclick=()=>{if(tx(()=>{const x=d(),g=x.gaps.find(g=>g.id===x.active
 $('cancelEdit').onclick=()=>{selected=null;entry='';render()};
 $('checkBtn').onclick=()=>{if(tx(()=>{const p=d().p.find(p=>p.id===selected&&!p.deleted);if(!p)throw Error('記録なし');p.checked=!p.checked;event('再確認','P'+pad(p.id)+' '+(p.checked?'確認済み':'確認解除'));})){entry='';selected=null;render();}};
 $('deleteBtn').onclick=()=>{const p=d().p.find(p=>p.id===selected&&!p.deleted);if(p&&confirm('P'+pad(p.id)+' の記録を取り消しますか？')&&tx(()=>{const q=d().p.find(p=>p.id===selected&&!p.deleted);q.deleted=true;if(d().finished){d().finished=false;event('再開','終了後の取消')}event('取消','P'+pad(q.id)+' '+q.sku+' × '+q.qty);})){entry='';selected=null;render();}};
-$('finishBtn').onclick=()=>{if(entry||selected!==null){toast('入力・修正を確定または取消してください。');return;}const rows=active(),mismatch=c().items.filter(v=>sum(rows.filter(p=>p.sku===v[0]))!==v[1]).length;
+$('finishBtn').onclick=()=>{if(needsReview(c()))return;if(entry||selected!==null){toast('入力・修正を確定または取消してください。');return;}const rows=active(),mismatch=c().items.filter(v=>sum(rows.filter(p=>p.sku===v[0]))!==v[1]).length;
   if(retired().some(p=>!p.deleted)){toast('旧SKU実績が残っています。原票と照合し、終了は保留してください。');return;}if(!confirm(mismatch?mismatch+' SKUに数量差があります。終了しますか？':'登録上の数量一致を確認して終了しますか？'))return;if(tx(()=>{const x=d();closeGap(Date.now(),'検品終了');x.running=false;x.anchor=null;x.finished=true;x.uncertain=false;event('終了',mismatch?'数量不一致あり':'登録上の数量一致');})){render();toast('検品を終了しました');}};
 $('settingsBtn').onclick=()=>{$('settingsPanel').classList.toggle('hidden');if(!$('settingsPanel').classList.contains('hidden'))$('settingsPanel').scrollIntoView({behavior:'smooth',block:'nearest'})};$('closeSettings').onclick=()=>$('settingsPanel').classList.add('hidden');
 $('baseThreshold').onchange=e=>{tx(()=>{state.base=Math.max(30,Math.min(1800,Math.round(Number(e.target.value)||180)))});render()};$('multiplier').onchange=e=>{tx(()=>{state.mult=Math.max(1.5,Math.min(5,Number(e.target.value)||2.2))});render()};
 $('demoBtn').onclick=()=>{if(entry||selected!==null){toast('入力・修正を確定または取消してください。');return;}if(real.containers.some(x=>x.running)){toast('実作業を中断してからデモを開始してください。');return;}demo=true;state=fresh();state.plans=cp(DEMO_PLANS);state.containers=state.plans.map(newContainer);const x=d(),now=Date.now();x.samples=[75,82,90,78];x.p.push({id:1,sku:sku(),qty:15,at:now-400000,interval:0,checked:false,edited:false,gap:false,deleted:false});x.p.push({id:2,sku:sku(),qty:12,at:now-325000,interval:75,checked:false,edited:false,gap:false,deleted:false});x.next=3;x.running=true;x.anchor=now-325000;x.fromStart=false;entry='';selected=null;tab='count';$('settingsPanel').classList.add('hidden');render();tick();toast('架空デモ：5分25秒の空白')};
 $('leaveDemo').onclick=()=>{demo=false;readSaved();state=real;entry='';selected=null;tab='count';render()};
-$('resetBtn').onclick=()=>{if(!c()||!confirm('現行予定の有効記録をすべて取消します。元の時刻・数量・取消履歴は残ります。続けますか？'))return;if(tx(()=>{for(const p of active()){p.deleted=true;event('取消','P'+pad(p.id)+' '+p.sku+' × '+p.qty)}if(d().running)pauseMutation();d().finished=false;d().samples=[];})){selected=null;entry='';render()}};
+$('resetBtn').onclick=()=>{if(needsReview(c())||!c()||!confirm('現行予定の有効記録をすべて取消します。元の時刻・数量・取消履歴は残ります。続けますか？'))return;if(tx(()=>{for(const p of active()){p.deleted=true;event('取消','P'+pad(p.id)+' '+p.sku+' × '+p.qty)}if(d().running)pauseMutation();d().finished=false;d().samples=[];})){selected=null;entry='';render()}};
 function download(name,content,type){const url=URL.createObjectURL(new Blob([content],{type}));const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),3000);}
 function safeFilename(s){return String(s).replace(/[^\p{L}\p{N}_.-]/gu,'_').slice(0,100)||'inspection'}
 function csvField(v){let s=String(v??'');if(/^[\s]*[=+\-@]/.test(s)||/^[\t\r\n]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'}
-$('csvBtn').onclick=()=>{if(!c())return;const rows=[['コンテナ','参照','SKU','パレット番号','ケース数','登録時刻','間隔秒','警告','再確認','取消'],...d().p.map(p=>[c().id,c().ref,p.sku,p.id,p.qty,new Date(p.at).toISOString(),p.interval,p.gap?'あり':'',p.checked?'済':'',p.deleted?'取消':'']),[],['種別','時刻','詳細'],...d().events.map(e=>[e.type,new Date(e.at).toISOString(),e.detail]),[],['警告開始','終了','警告基準秒','直前パレット','確認状況'],...d().gaps.map(g=>[new Date(g.start).toISOString(),g.end!==null?new Date(g.end).toISOString():'',g.limit,g.after,g.reason||'未確認'])];download((demo?'demo_':'')+safeFilename(c().id)+'_inspection.csv','\ufeff'+rows.map(r=>r.map(csvField).join(',')).join('\r\n'),'text/csv;charset=utf-8')};
+$('csvBtn').onclick=()=>{
+  const plan=c();
+  if(!plan)return;
+  const current=new Set(plan.items.map(([sku])=>sku));
+  const iso=at=>new Date(at).toISOString();
+  const uid=plan.uid??'デモ';
+  const rows=[
+    ['内部計画ID','登録時の版','登録時コンテナ','登録時ref','SKU','パレット番号','ケース数','登録時刻',
+      '間隔秒','警告','再確認','取消','SKU区分','現行集計','現在の版','現在のコンテナ','現在のref','計画状態'],
+    ...d().p.map(p=>[uid,p.origin?.version??'不明',p.origin?.id??'不明',p.origin?.ref??'不明',
+      p.sku,p.id,p.qty,iso(p.at),p.interval,p.gap?'あり':'',p.checked?'済':'',p.deleted?'取消':'有効',
+      current.has(p.sku)?'現行SKU':'旧SKU',current.has(p.sku)&&!p.deleted?'対象':'集計外',
+      (plan.changes?.length??0)+1,plan.id,plan.ref,needsReview(plan)?'要確認':'']),
+    [],['内部計画ID','訂正後の版','訂正時刻','原票版','訂正理由','変更前コンテナ','変更前ref','変更後コンテナ','変更後ref'],
+    ...(plan.changes||[]).map((r,i)=>[uid,i+2,iso(r.at),r.source,r.reason,r.before.id,r.before.ref,r.after.id,r.after.ref]),
+    [],['内部計画ID','全版の履歴・種別','時刻','詳細'],
+    ...d().events.map(e=>[uid,e.type,iso(e.at),e.detail]),
+    [],['内部計画ID','警告開始','終了','警告基準秒','直前パレット','確認状況'],
+    ...d().gaps.map(g=>[uid,iso(g.start),g.end!==null?iso(g.end):'',g.limit,g.after,g.reason||'未確認'])
+  ];
+  download((demo?'demo_':'')+safeFilename(plan.id)+'_inspection.csv',
+    '\ufeff'+rows.map(r=>r.map(csvField).join(',')).join('\r\n'),'text/csv;charset=utf-8');
+};
 document.addEventListener('keydown',e=>{if(tab!=='count'||!$('skuOverlay').classList.contains('hidden')||!$('planPanel').classList.contains('hidden')||!$('settingsPanel').classList.contains('hidden')||['INPUT','SELECT','TEXTAREA','BUTTON'].includes(document.activeElement.tagName))return;if(/^\d$/.test(e.key)){e.preventDefault();keypress(e.key)}else if(e.key==='Enter'){e.preventDefault();keypress('確定')}else if(e.key==='Backspace'){e.preventDefault();keypress('⌫')}});
-function renderRecent(){const box=$('recentSKUs'),latest=[...new Set(active().slice().reverse().map(p=>p.sku))].filter(v=>v!==sku()).slice(0,3);box.innerHTML='';box.classList.toggle('hidden',latest.length===0);if(!latest.length)return;const label=document.createElement('span');label.className='caption';label.textContent='直近';box.append(label);for(const v of latest){let b=document.createElement('button');b.textContent=v;b.title=v;b.disabled=!demo&&!canWrite();b.onclick=()=>selectSku(c().items.findIndex(item=>item[0]===v));box.append(b)}}
+function renderRecent(){const box=$('recentSKUs'),latest=[...new Set(active().slice().reverse().map(p=>p.sku))].filter(v=>v!==sku()).slice(0,3);box.innerHTML='';box.classList.toggle('hidden',latest.length===0);if(!latest.length)return;const label=document.createElement('span');label.className='caption';label.textContent='直近';box.append(label);for(const v of latest){let b=document.createElement('button');b.textContent=v;b.title=v;b.disabled=needsReview(c())||!demo&&!canWrite();b.onclick=()=>selectSku(c().items.findIndex(item=>item[0]===v));box.append(b)}}
 function renderPicker(){
   if(!c())return;const query=normSKU($('skuSearch').value),items=c().items;
   const currentRows=active(),mapped=items.map((v,i)=>{const ps=currentRows.filter(p=>p.sku===v[0]),q=sum(ps);return {id:v[0],i,planned:v[1],qty:q,diff:v[1]-q,pallets:ps.length}});
@@ -266,8 +346,9 @@ function parseCsv(text){
   if(quoted)throw Error('CSVの引用符が閉じられていません。');line();return rows;
 }
 function parsePlans(text) {
-  text=text.replace(/^\ufeff/,'').trim();
+  text=text.replace(/^\ufeff/,'');
   if(!text || text.length>500000 || /\ufffd|\ufeff/.test(text)) throw Error('計画が空、50万文字超、または文字化けがあります。');
+  text=text.trim();
   let plans;
   if(text.startsWith('{') || text.startsWith('[')){
     const v=JSON.parse(text);
@@ -296,7 +377,7 @@ function parsePlans(text) {
     plans=[...map.values()];
   }
   if(!Array.isArray(plans)||!plans.length||plans.length>500)throw Error('計画は1〜500件です。');
-  plans=plans.map(normalizePlan);
+  plans=plans.map(p=>normalizePlan(p));
   if(new Set(plans.map(planKey)).size!==plans.length)throw Error('コンテナと参照番号の重複があります。');
   return plans;
 }
@@ -337,8 +418,32 @@ function renderAudit(){
   $('retiredTitle').textContent='旧SKU実績 '+sum(old.filter(p=>!p.deleted))+' ケース（現行集計外・取消含む明細）';
   $('retiredRows').textContent=old.map(p=>'P'+p.id+' '+p.sku+' × '+p.qty+' '+new Date(p.at).toISOString()+
     (p.checked?' 確認済':'')+(p.edited?' 修正済':'')+(p.deleted?' 取消':'')).join('\n');
-  $('audit').textContent=(c()?.changes||[]).map(r=>new Date(r.at).toLocaleString('ja-JP')+
+  $('audit').textContent=(d().events.some(e=>suspect(e.detail))?'過去の履歴に文字化けの疑いがあります。原文を保持しています。\n':'')+(c()?.changes||[]).map(r=>new Date(r.at).toLocaleString('ja-JP')+
     ' 原票 '+r.source+' ／ '+r.reason+'（確認済'+(r.wasFinished?'・終了解除':'')+'）\n'+diff(r.before,r.after)).join('\n\n');
+  const actions=$('retiredActions');
+  actions.innerHTML='';
+  for(const row of old.filter(p=>!p.deleted)){
+    const button=document.createElement('button');
+    button.textContent='P'+row.id+' の旧実績を照合して取消';
+    button.disabled=!canWrite()||demo||needsReview(c());
+    button.onclick=()=>{
+      try{
+        requireIdle();
+        const reason=prompt('原票と現物を照合してください。誤登録の場合のみ取消理由を入力（300文字以内）');
+        if(reason===null)return;
+        if(!str(reason.trim(),1,300))throw Error('取消理由を確認してください。');
+        const detail='P'+row.id+' '+row.sku+' × '+row.qty+' ／ '+reason.trim();
+        if(!confirm(detail+'\n旧実績を取消しますか？ 他SKUへの移動は行いません。'))return;
+        if(tx(()=>{
+          const target=retired().find(p=>p.id===row.id&&!p.deleted);
+          if(!target)throw Error('照合対象が変更されました。');
+          target.deleted=true;
+          event('旧SKU照合取消',detail);
+        },1))render();
+      }catch(e){toast(e.message);}
+    };
+    actions.append(button);
+  }
   $('correctPlan').disabled=!c()||demo||!canWrite();
 }
 
@@ -387,7 +492,7 @@ $('correctPlan').onclick=()=>{
     $('correction').classList.remove('hidden');
     $('original').textContent='訂正対象 '+planKey(c());
     $('importPlan').textContent='差分を確認して訂正';
-    $('planText').value=JSON.stringify([normalizePlan(c())],null,2);
+    $('planText').value=JSON.stringify([savedSnapshot(c())],null,2);
   }catch(e){$('planError').textContent=e.message;}
 };
 $('reason').oninput=$('source').oninput=clearCandidate;
@@ -423,7 +528,7 @@ function preparePlan(){
     requireIdle();
     if(c()?.uid!==correcting||plans.length!==1)throw Error('訂正対象を再選択し、1計画だけ指定してください。');
     if(!source||!reason)throw Error('原票版と訂正理由を入力してください。');
-    const before=normalizePlan(c()),after=plans[0];
+    const before=savedSnapshot(c()),after=plans[0];
     if(JSON.stringify(before)===JSON.stringify(after))throw Error('変更がありません。');
     if(retired().some(p=>after.items.some(([name])=>name===p.sku)))
       throw Error('旧SKU実績との混在を避けるため再追加できません。手動で照合してください。');
@@ -494,6 +599,17 @@ function backupText(value){
   readBackup(text);
   return text;
 }
+$('rescueRaw').onclick=()=>{
+  try{
+    if(demo)return;
+    const raw=localStorage.getItem(KEY);
+    if(raw===null)throw Error('保存原文がありません。');
+    // Wrap as a string to preserve even unpaired UTF-16 code units.
+    download('container-inspection-UNVERIFIED-raw.json',
+      JSON.stringify({kind:'unverified-localStorage-copy',raw}),'application/json');
+    $('restoreStatus').textContent='未検証の原文コピーです。通常の退避・復元には使用できません。非公開で保管してください。';
+  }catch(e){$('restoreStatus').textContent='原文を取得できません。'+e.message;}
+};
 $('backupBtn').onclick=()=>exportBackup(false);
 $('backupOne').onclick=()=>exportBackup(true);
 function exportBackup(single){
