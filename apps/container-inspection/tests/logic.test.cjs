@@ -120,3 +120,34 @@ assert.throws(()=>run('const conflict=cp(state);conflict.containers[0].p[0].orig
 assert.throws(()=>run('const moved=cp(state);moved.containers[0].p[0].sku="W";validateState(moved)'),/登録履歴/);
 assert.throws(()=>run('const lost=cp(state);lost.containers[0].events.pop();validateState(lost)'),/変更履歴/);
 console.log('PASS: BOM and legacy event text, safe reintroduction before first registration, subsequent corrections, incompatible snapshots');
+
+// Replay also applies to older schema 2 data without structured event IDs.
+const history=json('state');
+const validateHistory=mutate=>{
+  sandbox.copy=structuredClone(history);
+  mutate(sandbox.copy.containers[0]);
+  return run('validateState(copy)');
+};
+assert.doesNotThrow(()=>validateHistory(x=>x.events.forEach(e=>delete e.palletId)));
+assert.throws(()=>validateHistory(x=>x.p.pop()),/パレット/);
+for(const field of ['checked','deleted','edited']){
+  assert.throws(()=>validateHistory(x=>x.p[0][field]=!x.p[0][field]),/変更履歴/);
+}
+assert.throws(()=>validateHistory(x=>x.p[0].qty=99),/変更履歴/);
+assert.throws(()=>validateHistory(x=>x.events=x.events.filter(e=>e.type!=='登録')),/件数/);
+assert.throws(()=>validateHistory(x=>x.events.find(e=>e.type==='登録').palletId=2),/履歴/);
+assert.throws(()=>validateHistory(x=>x.events.push({type:'旧SKU照合取消',detail:'P1 X × 1 ／ ',at:1})),/理由/);
+assert.throws(()=>validateHistory(x=>{
+  x.p[0].deleted=true;
+  x.events.push({type:'取消',detail:'P01 X × 1',at:1});
+}),/理由/);
+assert.doesNotThrow(()=>validateHistory(x=>{
+  x.p[0].deleted=true;
+  x.events.push({type:'旧SKU照合取消',detail:'P1 X × 1 ／ 照合済み',at:1});
+}));
+assert.throws(()=>validateHistory(x=>{
+  x.p[0].deleted=true;
+  x.events.push({type:'旧SKU照合取消',detail:'P1 X × 1 ／ 照合済み',at:1},
+    {type:'再確認',detail:'P01 確認済み',at:1});
+}),/取消後/);
+console.log('PASS: bidirectional pallet history, edit/check/cancel flags, old schema 2, missing rows and retired reasons');

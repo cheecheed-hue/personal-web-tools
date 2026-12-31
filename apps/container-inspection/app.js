@@ -9,7 +9,7 @@ const isInt=(n,min,max)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
 const ts=n=>isInt(n,0,8640000000000000), storedString=(v,min,max)=>typeof v==='string'&&v.length>=min&&v.length<=max&&!/[\u0000-\u001f\u007f]/.test(v);
 const suspect=v=>/[\ufffd\ufeff]/.test(v);
 const str=(v,min,max)=>storedString(v,min,max)&&!suspect(v);
-const needsReview=p=>!!p&&(suspect(p.id)||suspect(p.ref)||p.items.some(([sku])=>suspect(sku)));
+const needsReview=p=>!!p&&(p.historyReview||suspect(p.id)||suspect(p.ref)||p.items.some(([sku])=>suspect(sku)));
 const planKey=p=>JSON.stringify([p.id,p.ref]);
 const normSKU=v=>String(v).normalize('NFKC').toUpperCase().replace(/[^\p{L}\p{N}]/gu,'');
 function normalizePlan(v,check=str) {
@@ -69,12 +69,26 @@ function saveFailure(count, message) {
   status();
   return failure;
 }
-// Registration order in the append-only event list survives clock changes.
-// A legacy pallet without registration metadata remains unknown in exports.
-function validateRegistrations(plan,x){
+// Replay in append order: device time may repeat or move backwards. Read the
+// pallet number first, then match the literal SKU (which may contain delimiters).
+const palletEvents=new Set(['登録','数量修正','再確認','取消','旧SKU照合取消']);
+// The original retired-pallet action uses unpadded IDs, unlike regular edits.
+const retiredPrefix=(id,sku,qty)=>'P'+id+' '+sku+' × '+qty+' ／ ';
+function eventQty(detail,prefix){
+  const suffix=detail.slice(prefix.length);
+  if(!detail.startsWith(prefix)||!/^[1-9]\d{0,3}$/.test(suffix))
+    throw Error('登録履歴のSKUまたは数量が一致しません。');
+  return Number(suffix);
+}
+function replayPallets(plan,x){
   const versions=[...plan.changes.map(r=>r.before),plan];
   const names=versions.map(v=>new Set(v.items.map(([sku])=>sku)));
-  const registrations=new Map();
+  const pallets=new Map(x.p.map(p=>[p.id,p]));
+  const replay=new Map();
+  const lastStart=new Map();
+  names.forEach((set,i)=>{
+    for(const sku of set)if(!names[i-1]?.has(sku))lastStart.set(sku,i+1);
+  });
   let version=1;
   for(const e of x.events){
     if(e.type==='計画訂正'){
@@ -82,35 +96,73 @@ function validateRegistrations(plan,x){
       if(!change||change.at!==e.at||e.detail!==change.source+' ／ '+change.reason)
         throw Error('計画訂正と変更履歴が一致しません。');
       version++;
-    }else if(e.type==='登録'){
-      const match=/^P(\d+) /.exec(e.detail);
-      if(match){
-        const id=Number(match[1]);
-        registrations.set(id,registrations.has(id)?null:{version,event:e});
-      }
+      continue;
+    }
+    if(!palletEvents.has(e.type))continue;
+    const id=Number(/^P(\d+) /.exec(e.detail)?.[1]);
+    const p=pallets.get(id);
+    if(!p)throw Error('登録履歴に対応するパレットがありません。');
+    if(e.palletId!==undefined&&(e.palletId!==id||!p.origin))
+      throw Error('登録履歴のパレット番号・登録時計画が一致しません。');
+    const tag='P'+pad(id)+' ';
+    const item=tag+p.sku;
+    const current=names[version-1].has(p.sku);
+    const row=replay.get(id);
+    if(e.type==='登録'){
+      if(row||id!==replay.size+1||e.at!==p.at||!current||version<lastStart.get(p.sku))
+        throw Error('登録履歴とSKUが不一致、重複、または旧SKU実績の再使用です。');
+      const snapshot=versions[version-1],o=p.origin;
+      if(o!==undefined&&(!o||o.uid!==plan.uid||o.version!==version||o.id!==snapshot.id||
+          o.ref!==snapshot.ref||o.sku!==p.sku))
+        throw Error('パレットの登録時計画・版が一致しません。');
+      replay.set(id,{qty:eventQty(e.detail,item+' × '),checked:false,edited:false,deleted:false});
+      continue;
+    }
+    if(!row||row.deleted)throw Error('登録前または取消後の変更履歴があります。');
+    if(e.type==='旧SKU照合取消'){
+      const prefix=retiredPrefix(id,p.sku,row.qty);
+      const reason=e.detail.slice(prefix.length);
+      if(current||!e.detail.startsWith(prefix)||!str(reason,1,300)||!reason.trim())
+        throw Error('旧SKUの照合取消に対象・数量・理由が必要です。');
+      row.deleted=true;
+      continue;
+    }
+    if(!current)throw Error('旧SKUには理由付きの照合取消が必要です。');
+    if(e.type==='数量修正'){
+      const qty=eventQty(e.detail,item+' '+row.qty+' → ');
+      if(qty===row.qty)throw Error('数量修正の前後が同じです。');
+      row.qty=qty;
+      row.edited=true;
+      row.checked=false;
+    }else if(e.type==='再確認'){
+      if(e.detail!==tag+(row.checked?'確認解除':'確認済み'))
+        throw Error('再確認履歴が一致しません。');
+      row.checked=!row.checked;
+    }else if(e.type==='取消'){
+      if(e.detail!==item+' × '+row.qty)throw Error('取消履歴のSKUまたは数量が一致しません。');
+      row.deleted=true;
     }
   }
   if(version!==versions.length)throw Error('計画訂正の変更履歴が不足しています。');
-  // An SKU can return before its first pallet, never after a pallet (even cancelled).
-  const lastStart=new Map();
-  names.forEach((set,i)=>{
-    for(const sku of set)if(!names[i-1]?.has(sku))lastStart.set(sku,i+1);
-  });
+  if(replay.size!==pallets.size||x.next!==replay.size+1)
+    throw Error('パレットと登録履歴の件数・連番が一致しません。');
   for(const p of x.p){
     if(x.finished&&!p.deleted&&!names.at(-1).has(p.sku))
       throw Error('旧SKUの有効実績が残る計画は終了できません。');
-    const reg=registrations.get(p.id);
-    if(p.origin===undefined&&version===1)continue;
-    const o=p.origin;
-    const prefix='P'+pad(p.id)+' '+p.sku+' × ';
-    if(!reg||reg.event.at!==p.at||!reg.event.detail.startsWith(prefix)||
-        !/^[1-9]\d{0,3}$/.test(reg.event.detail.slice(prefix.length))||
-        !names[reg.version-1].has(p.sku)||reg.version<lastStart.get(p.sku))
-      throw Error('登録履歴とSKUが不一致、または旧SKU実績の再使用です。');
-    const snapshot=versions[reg.version-1];
-    if(o!==undefined&&(!o||o.uid!==plan.uid||o.version!==reg.version||o.id!==snapshot.id||
-        o.ref!==snapshot.ref||o.sku!==p.sku))
-      throw Error('パレットの登録時計画・版が一致しません。');
+    const row=replay.get(p.id);
+    if(row.qty!==p.qty||row.checked!==p.checked||row.edited!==p.edited||row.deleted!==(p.deleted===true))
+      throw Error('P'+pad(p.id)+' の数量・再確認・修正・取消が変更履歴と一致しません。');
+  }
+}
+
+function validateRegistrations(plan,x){
+  // Only uncorrected v1 data with no modern registrations can be quarantined.
+  // Derive this again on every read. Never trust a review flag in a backup.
+  try{replayPallets(plan,x);}
+  catch(error){
+    if(plan.uid!=='legacy:'+planKey(plan)||plan.changes.length||x.p.some(p=>p.origin!==undefined)||
+       x.events.some(e=>e.palletId!==undefined||e.type==='計画訂正'||e.type==='旧SKU照合取消'))throw error;
+    plan.historyReview=true;
   }
 }
 
@@ -127,7 +179,8 @@ function validateState(v){
       if(!p||!isInt(p.id,1,x.next-1)||ids.has(p.id)||!skus.has(p.sku)||!isInt(p.qty,1,9999)||!ts(p.at)||!isInt(p.interval,0,86400000)||typeof p.gap!=='boolean'||typeof p.checked!=='boolean'||typeof p.edited!=='boolean'||(p.deleted!==undefined&&typeof p.deleted!=='boolean'))throw Error('パレット記録の形式が不正です。');
       ids.add(p.id);
     }
-    if(!x.events.every(e=>e&&storedString(e.type,1,50)&&storedString(e.detail,0,1000)&&ts(e.at)))throw Error('変更履歴の形式が不正です。');
+    if(!x.events.every(e=>e&&storedString(e.type,1,50)&&storedString(e.detail,0,1000)&&ts(e.at)&&
+        (e.palletId===undefined||e.type==='登録'&&isInt(e.palletId,1,x.next-1))))throw Error('変更履歴の形式が不正です。');
     validateRegistrations(plans[i],x);
     const gIds=new Set();
     for(const g of x.gaps){
@@ -136,7 +189,7 @@ function validateState(v){
     }
     if(x.activeGap!==null&&(!gIds.has(x.activeGap)||!x.running||x.gaps.find(g=>g.id===x.activeGap).end!==null))throw Error('登録間隔の状態が不正です。');
     if(x.gaps.some(g=>g.end===null&&g.id!==x.activeGap))throw Error('未終了の登録間隔が不正です。');
-    return {p:x.p.map(p=>({...(p.origin===undefined?{}:{origin:{uid:p.origin.uid,version:p.origin.version,id:p.origin.id,ref:p.origin.ref,sku:p.origin.sku}}),id:p.id,sku:p.sku,qty:p.qty,at:p.at,interval:p.interval,gap:p.gap,checked:p.checked,edited:p.edited,deleted:p.deleted===true})),events:x.events.map(e=>({type:e.type,detail:e.detail,at:e.at})),gaps:x.gaps.map(g=>({id:g.id,start:g.start,detected:g.detected,end:g.end,limit:g.limit,after:g.after,reason:g.reason})),samples:x.samples.slice(-8),running:x.running,anchor:x.anchor,acked:x.acked,activeGap:x.activeGap,next:x.next,sku:x.sku,finished:x.finished,fromStart:x.fromStart,uncertain:x.uncertain};
+    return {p:x.p.map(p=>({...(p.origin===undefined?{}:{origin:{uid:p.origin.uid,version:p.origin.version,id:p.origin.id,ref:p.origin.ref,sku:p.origin.sku}}),id:p.id,sku:p.sku,qty:p.qty,at:p.at,interval:p.interval,gap:p.gap,checked:p.checked,edited:p.edited,deleted:p.deleted===true})),events:x.events.map(e=>({type:e.type,detail:e.detail,at:e.at,...(e.palletId===undefined?{}:{palletId:e.palletId})})),gaps:x.gaps.map(g=>({id:g.id,start:g.start,detected:g.detected,end:g.end,limit:g.limit,after:g.after,reason:g.reason})),samples:x.samples.slice(-8),running:x.running,anchor:x.anchor,acked:x.acked,activeGap:x.activeGap,next:x.next,sku:x.sku,finished:x.finished,fromStart:x.fromStart,uncertain:x.uncertain};
   });
   return {schema:2,ci:v.ci,base:v.base,mult:v.mult,plans,containers};
 }
@@ -249,7 +302,9 @@ function commit(value){
       closeGap(now,'次パレット登録');
       const origin={uid:c().uid,version:(c().changes?.length??0)+1,id:c().id,ref:c().ref,sku:sku()};
       const p={origin,id:x.next++,sku:sku(),qty:n,at:now,interval:delta,gap,checked:false,edited:false,deleted:false};x.p.push(p);
-      event('登録','P'+pad(p.id)+' '+p.sku+' × '+n,now);x.anchor=now;x.acked=false;x.fromStart=false;x.uncertain=false;msg='P'+pad(p.id)+' '+n+'ケース 登録';
+      // Keep an independent ID even if a migrated plan loses its only modern row.
+      x.events.push({type:'登録',detail:'P'+pad(p.id)+' '+p.sku+' × '+n,at:now,palletId:p.id});
+      x.anchor=now;x.acked=false;x.fromStart=false;x.uncertain=false;msg='P'+pad(p.id)+' '+n+'ケース 登録';
     }
   }))return;
   entry='';selected=null;$('message').textContent='';render();toast(msg);
@@ -270,7 +325,8 @@ function render(){
   renderAudit();const currentRows=active();let matches=0;$('summaryList').innerHTML='';items.forEach((v,i)=>{const pr=currentRows.filter(p=>p.sku===v[0]),q=sum(pr),diff=v[1]-q;if(!diff)matches++;const div=document.createElement('div');div.className='skurow';div.innerHTML='<div><button>'+esc(v[0])+'</button><small>'+pr.length+'枚　'+q+' / '+v[1]+' ケース</small><div class="bar"><span style="width:'+Math.min(100,q/v[1]*100)+'%;background:'+(q>v[1]?'#b92035':'#007c70')+'"></span></div></div><span class="tag '+(diff===0?'good':diff<0?'bad':'warn')+'">'+(diff===0?'一致':diff<0?'超過 '+(-diff):'残 '+diff)+'</span>';div.querySelector('button').disabled=!writable;div.querySelector('button').onclick=()=>{if(selectSku(i))setTab('count')};$('summaryList').append(div)});$('completed').textContent=matches+' / '+items.length+' SKU 一致';$('finishBtn').textContent=x.finished?'終了済み':'検品を終了する';$('finishBtn').disabled=!c()||x.finished||!writable;
   $('baseThreshold').value=state.base;$('multiplier').value=state.mult;
   ['pauseBtn','skuPickerBtn','checkBtn','deleteBtn','resetBtn','container','ackBtn'].forEach(id=>$(id).disabled=!c()||!writable);
-  $('reviewWarning').classList.toggle('hidden',!needsReview(c()));
+  $('reviewWarning').classList.toggle('hidden',!needsReview(c())||!!c()?.historyReview);
+  $('historyWarning').classList.toggle('hidden',!c()?.historyReview);
   $('container').disabled=!c()||!demo&&!canWrite();
   if(x.running)$('pauseBtn').disabled=!demo&&!canWrite();
   document.querySelectorAll('#keyboard button').forEach(b=>b.disabled=!c()||!writable);
@@ -432,7 +488,7 @@ function renderAudit(){
         const reason=prompt('原票と現物を照合してください。誤登録の場合のみ取消理由を入力（300文字以内）');
         if(reason===null)return;
         if(!str(reason.trim(),1,300))throw Error('取消理由を確認してください。');
-        const detail='P'+row.id+' '+row.sku+' × '+row.qty+' ／ '+reason.trim();
+        const detail=retiredPrefix(row.id,row.sku,row.qty)+reason.trim();
         if(!confirm(detail+'\n旧実績を取消しますか？ 他SKUへの移動は行いません。'))return;
         if(tx(()=>{
           const target=retired().find(p=>p.id===row.id&&!p.deleted);
@@ -444,7 +500,7 @@ function renderAudit(){
     };
     actions.append(button);
   }
-  $('correctPlan').disabled=!c()||demo||!canWrite();
+  $('correctPlan').disabled=!c()||!!c()?.historyReview||demo||!canWrite();
 }
 
 function requireIdle(){
@@ -526,6 +582,7 @@ function preparePlan(){
   let details='';
   if(correcting){
     requireIdle();
+    if(c()?.historyReview)throw Error('旧履歴を照合できない計画は訂正できません。');
     if(c()?.uid!==correcting||plans.length!==1)throw Error('訂正対象を再選択し、1計画だけ指定してください。');
     if(!source||!reason)throw Error('原票版と訂正理由を入力してください。');
     const before=savedSnapshot(c()),after=plans[0];
@@ -641,9 +698,11 @@ $('restoreFile').onchange=async e=>{
     recordFor(next,revision+1);
     const warning=refWarning(imported.plans);
     if(warning&&!confirm(warning+'\n別計画として復元しますか？'))throw Error('復元を取消しました。');
-    if(!confirm(count+'件を追加復元しますか？進行中だった作業は中断として復元します。'))throw Error('復元を取消しました。');
+    const review=imported.plans.filter(p=>p.historyReview).length;
+    const note=review?'旧履歴を照合できない'+review+'件は要確認・入力停止です。':'';
+    if(!confirm(note+count+'件を追加復元しますか？進行中だった作業は中断として復元します。'))throw Error('復元を取消しました。');
     if(!tx(()=>Object.assign(state,next),count))throw Error(failure);
-    $('restoreStatus').textContent=count+'件を追加復元しました。';render();
+    $('restoreStatus').textContent=count+'件を追加復元しました。'+note;render();
   }catch(err){
     $('restoreStatus').textContent=(count?'未保存 '+count+'件。':'復元なし。')+err.message+
       ' 元データと退避ファイルを保管し、容量不足時は空の別環境で再試行してください。';

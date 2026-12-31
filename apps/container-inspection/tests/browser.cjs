@@ -99,6 +99,28 @@ const backup=async (p,id="backupBtn")=>{
     assert.equal((await saved(damaged)).containers[1].p[0].qty,12);
     await damaged.context().close();
 
+    // A genuine v1 archive with an unreadable legacy event layout. Never
+    // synthesize a registration or allow counting on the affected plan.
+    const uncertain=JSON.parse(legacyBackup);
+    uncertain.state.plans[0].items[0][0]='OLD';
+    uncertain.state.containers[0].p[0].sku='OLD';
+    uncertain.state.containers[0].events.find(e=>e.type==='登録').detail='旧形式・識別不能';
+    const legacyPage=await open(await browser.newContext());
+    assert.match(await restore(legacyPage,Buffer.from(JSON.stringify(uncertain))),/要確認/);
+    await legacyPage.waitForSelector('#historyWarning');
+    assert(await legacyPage.locator('.quick').first().isDisabled());
+    await legacyPage.click('#openPlan');
+    assert(await legacyPage.isDisabled('#correctPlan'));
+    await legacyPage.click('#closePlan');
+    await legacyPage.selectOption('#container','1');
+    await legacyPage.locator('.quick').first().click();
+    await legacyPage.click('#pauseBtn');
+    await legacyPage.click('#settingsBtn');
+    const preserved=JSON.parse(await backup(legacyPage));
+    assert.deepEqual(preserved.state.containers[0],uncertain.state.containers[0]);
+    assert.equal(preserved.state.containers[1].p[0].qty,12);
+    await legacyPage.context().close();
+    console.log('PASS ambiguous v1 history isolated, original events retained and other plan writable');
     const recover=await open(await browser.newContext());
     await recover.click('#settingsBtn');
     assert.match(await restore(recover,legacyBackup),/追加復元しました/);
@@ -215,6 +237,19 @@ const backup=async (p,id="backupBtn")=>{
       assert.doesNotMatch(await restore(isolated,Buffer.from(JSON.stringify(bad))),/追加復元しました/);
       assert.equal(await raw(isolated),null);
     };
+    await reject(x=>x.p.splice(0,1));
+    await reject(x=>x.p[0].deleted=true);
+    await reject(x=>x.p[0].edited=false);
+    await reject(x=>x.p[0].checked=true);
+    await reject(x=>x.events.push(x.events.find(e=>e.type==='登録')));
+    await reject(x=>{
+      x.p[0].deleted=true;
+      x.events.push({type:'旧SKU照合取消',detail:'P1 X × 15 ／ ',at:1});
+    });
+    await reject(x=>{
+      x.p[0].deleted=true;
+      x.events.push({type:'取消',detail:'P01 X × 15',at:1});
+    });
     await reject(x=>x.finished=true);
     await reject(x=>x.p[0].origin.version=2);
     await reject(x=>x.p[0].origin.id='B');
@@ -237,18 +272,64 @@ const backup=async (p,id="backupBtn")=>{
     await fresh.locator('.pallet').first().click();await fresh.click('#deleteBtn');
     const late=(await saved(fresh)).containers[0].p[1];
     assert(late.deleted);assert.equal(late.origin.version,2);
+    // A single real UI-generated backup with both retired and active pallets.
+    // Equal timestamps and a clock reversal must not reorder the event stream.
+    const sku='A × 12 → 15 ／ P02 記録';
+    await correct(fresh,'B,'+sku+',20,T');
+    await fresh.evaluate(()=>{Date.now=()=>1700000000000});
+    await fresh.locator('.quick').first().click();
+    await fresh.click('#pauseBtn');
+    const check=async()=>{
+      await fresh.locator('.pallet').first().click();
+      await fresh.click('#checkBtn');
+    };
+    await check();
+    await fresh.locator('.pallet').first().click();
+    await fresh.locator('.quick').nth(1).click();
+    assert.equal((await saved(fresh)).containers[0].p[2].checked,false);
+    await fresh.evaluate(()=>{Date.now=()=>1600000000000});
+    await check();await check();await check();
+    const verified=await backup(fresh);
+    const source=JSON.parse(verified);
+    const finalRows=source.state.containers[0].p;
+    assert(finalRows[1].deleted&&finalRows[2].checked&&finalRows[2].edited);
+    assert.equal(finalRows[2].qty,15);
+    const receiver=await open(await browser.newContext());
+    for(const mutate of [
+      x=>x.p.shift(),x=>x.p[0].deleted=true,x=>x.p[2].qty=99,x=>x.p[2].checked=false,
+      x=>x.p[1].deleted=false,x=>x.events.pop(),x=>x.events.find(e=>e.type==='数量修正').detail='P01 X 11 → 15'
+    ]){
+      const bad=structuredClone(source);
+      mutate(bad.state.containers[0]);
+      const result=await restore(receiver,Buffer.from(JSON.stringify(bad)));
+      assert.match(result,/復元なし/);
+      assert.equal(await raw(receiver),null);
+    }
+    assert.match(await restore(receiver,verified),/追加復元しました/);
+    assert.deepEqual(await saved(receiver),source.state);
+    await receiver.click('#settingsBtn');
+    assert.deepEqual(JSON.parse(await backup(receiver)).state,source.state);
+    await receiver.click('#resetBtn');
+    assert((await saved(receiver)).containers[0].p[2].deleted);
+    await receiver.context().close();
+    console.log('PASS missing retired row, false cancellation, quantity and check tampering rejected; valid edit/recheck/bulk cancel and clock reversal');
     await fresh.context().close();
     console.log('PASS CSV registration identity, later edits, conflicting backups, raw rescue');
     for(const size of [20,24]){
       const fixture={...old,plans:[],containers:[]};
       for(let i=0;i<size;i++){
         fixture.plans.push({id:'FAKE-'+i,ref:'R',items:Array.from({length:1000},(_,j)=>['0'+j+'架'.repeat(36)+'x'.repeat(72),123])});
-        fixture.containers.push({...before.containers[0],p:before.containers[0].p.map(({origin,...r})=>({...r,sku:fixture.plans[i].items[0][0]}))});
+        const sku=fixture.plans[i].items[0][0];
+        const template=before.containers[0];
+        fixture.containers.push({...template,
+          p:template.p.map(({origin,...r})=>({...r,sku})),
+          events:template.events.map(({palletId,...e})=>({...e,detail:e.detail.replace('0007',sku)}))});
       }
       const v1=Buffer.from(JSON.stringify({app:'container-inspection',version:1,state:fixture},null,2));
       const src=await open(await browser.newContext());
       await src.click('#settingsBtn');
       assert.match(await restore(src,v1),/追加復元しました/);
+      assert(!(await saved(src)).plans.some(plan=>plan.historyReview));
       const file=await backup(src);
       console.log(size,'plans, v1',v1.length,'bytes, v2',file.length,'bytes');
       const dest=await open(await browser.newContext());
