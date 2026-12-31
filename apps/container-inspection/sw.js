@@ -1,6 +1,6 @@
 /* アプリごとにスコープ・キャッシュ名を分離。実データ・出力はキャッシュしない。 */
 const PREFIX = 'personal-web-tools-container-inspection-shell-';
-const CACHE = PREFIX + 'v1';
+const CACHE = PREFIX + 'v2';
 const BASE = self.registration.scope;
 const urls = [
   './','./index.html','./app.js','./manifest.webmanifest','./icons/icon-192.png',

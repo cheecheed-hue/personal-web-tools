@@ -9,7 +9,7 @@ const els=new Map(),get=id=>{if(!els.has(id))els.set(id,new El());return els.get
 const store=new Map(),events=new Map();
 let fail=false;
 const sandbox={
- console, structuredClone, Date, Math, Map, Set, JSON, Number, String, RegExp, Promise, Error, URL, Blob,
+ console, crypto, TextDecoder, TextEncoder, structuredClone, Date, Math, Map, Set, JSON, Number, String, RegExp, Promise, Error, URL, Blob,
  navigator:{locks:{request:(_,opts,cb)=>cb({})}},
  localStorage:{getItem:key=>store.get(key)??null,setItem:(k,v)=>{if(fail)throw Error('quota');store.set(k,v)}},
  window:{addEventListener:(n,cb)=>events.set(n,cb)},document:{getElementById:get,createElement:()=>new El(),querySelectorAll:()=>[],addEventListener:()=>{},visibilityState:'visible',body:{style:{}}},
@@ -25,7 +25,7 @@ assert.throws(()=>run("parsePlans('A,001,0,X')"),/正の整数/);
 assert.throws(()=>run("parsePlans('A,001,1.5,X')"),/整数/);
 assert.equal(run("csvField('=1+1')"), "\"'=1+1\"");
 assert.equal(run("esc('<img src=x>')"),'&lt;img src=x&gt;');
-run("tx(()=>{state.plans=parsePlans('A,0007,30,TEST\\nA,0070,48,TEST\\nB,X07,15,TEST');state.containers=state.plans.map(newContainer)});render()");
+run("tx(()=>{state.plans=parsePlans('A,0007,30,TEST\\nA,0070,48,TEST\\nB,X07,15,TEST').map(p=>storedPlan(p,1));state.containers=state.plans.map(newContainer)});render()");
 run("commit(12);commit(16)");assert.equal(run('sum(skuRows())'),28);assert.equal(run('active().length'),2);
 run("selected=1;$('checkBtn').onclick()");assert(run('d().p[0].checked'));
 const at=run('d().p[0].at');
@@ -45,3 +45,49 @@ fail=false;run("readSaved()");assert(run('canWrite()'));assert.equal(run('sum(sk
 const validated=run("validateState(JSON.parse(rawSaved).state).plans.length");assert.equal(validated,2);
 assert.throws(()=>run("validateState({...real,plans:[]})"),/保存形式/);
 console.log('PASS: CSV validation, leading zeros, duplicate refusal, escaping, commit/edit/recheck, original time, SKU/container separation, persisted reload, uncertain gap, demo isolation, quota rollback, strict restore schema (mock storage/DOM)');
+
+const parse=text=>run('parsePlans('+JSON.stringify(text)+')');
+assert.equal(parse('\ufeff container , sku , qty \r\nX,"00,1""A",4')[0].items[0][0],'00,1"A');
+for(const csv of ['container,sku,qty,unit\nX,S,1,PCS','container,sku,qty,unit\nX,S,1,CTN',
+  'id,sku,qty\nX,S,1','container,sku,qty\nX,S,1,R','X,S,1\nX,Z,2,R','X,"S,2','X,S",2',
+  'X,S,10000000','X,S,','X,S,1\n,,','X,�,1','[{"id":"X","items":[[1,1]]}]',
+  '[{"id":"X","items":[["S",1]],"unit":"PCS"}]'])assert.throws(()=>parse(csv),csv);
+assert.throws(()=>run('decodePlan(new Uint8Array([0x81]))'),/復号/);
+assert.throws(()=>run("decodePlan(new TextEncoder().encode('�'))"),/置換/);
+assert.throws(()=>run('decodePlan(new Uint8Array([0xc2,0xa2]))'),/曖昧/);
+assert.equal(run("decodePlan(new Uint8Array([0xc2,0xa2]),'utf-8')"),'¢');
+assert.equal(run("decodePlan(new Uint8Array([0x93,0xfa,0x96,0x7b]),'shift_jis')"),'日本');
+assert.equal(run("decodePlan(new Uint8Array([239,187,191,0xc2,0xa2]))"),'¢');
+assert.match(run("refWarning(parsePlans('Z,S,1,A\\nZ,S,1,B'))"),/別ref/);
+assert.match(run("refWarning(parsePlans('A,S,1'))"),/別ref/);
+const truePlan=parse('Z,A,2\nZ,B,3')[0], swapped=parse('Z,A,3\nZ,B,2')[0];
+const total=p=>p.items.reduce((s,r)=>s+r[1],0);
+assert.equal(total(truePlan),total(swapped)); // Syntax and total cannot detect a swapped allocation.
+assert.notDeepEqual(truePlan.items,swapped.items);
+
+run("entry='1';$('correctPlan').onclick()");
+assert.equal(run('correcting'),null);
+run("entry='';pause();$('correctPlan').onclick()");
+assert.equal(run('correcting'),null);
+run("pause();$('correctPlan').onclick();$('source').value='v2';$('reason').value='訂正';$('planText').value='B,X07,30,TEST\\nB,NEW,3,TEST';$('previewPlan').onclick()");
+assert.match(get('planPreview').textContent,/15 → 30/);
+const unchanged=run('rawSaved');
+run("$('planText').value='B,X07,300,TEST';$('importPlan').onclick()");
+assert.equal(run('rawSaved'),unchanged);
+run("$('previewPlan').onclick()");
+sandbox.confirm=()=>false;
+run("$('importPlan').onclick()");
+assert.equal(run('rawSaved'),unchanged);
+sandbox.confirm=()=>true;
+run("$('importPlan').onclick()");
+assert.equal(run('c().items[0][1]'),300);
+assert.equal(run('c().changes[0].before.items[0][1]'),15);
+assert.throws(()=>run('const damaged=cp(state);damaged.plans[1].changes[0].after.id="changed";validateState(damaged)'),/訂正履歴/);
+assert.throws(()=>run('const duplicate=cp(state);duplicate.plans[1].uid=duplicate.plans[0].uid;validateState(duplicate)'),/重複/);
+assert.throws(()=>run('readBackup(JSON.stringify({app:APP,version:1,state:state}))'),/退避形式/);
+assert.throws(()=>run('const oversized=cp(state);oversized.containers[0].events=Array(5300).fill({type:"X",at:1,detail:"X".repeat(1000)});recordFor(oversized,1)'),/上限/);
+const key=run('KEY');
+store.set(key,'invalid');
+run('readSaved();commit(12)');
+assert(!run('canWrite()'));assert.equal(store.get(key),'invalid');
+console.log('PASS: strict CSV, bytes, ambiguous encoding, unit, equal totals, refs, interruption, preview changes, audit, duplicate IDs, capacity and unreadable storage');
